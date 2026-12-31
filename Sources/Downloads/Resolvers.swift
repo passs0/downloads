@@ -985,48 +985,12 @@ actor LinkResolverEngine {
         }
 
         let canonicalPageURL = "https://dropdrive.rip/d/\(shortCode)"
-        await onProgress("Checking DropDrive verification requirements…")
+        await onProgress("Fetching DropDrive file metadata…")
         let sessionConfig = URLSessionConfiguration.ephemeral
         sessionConfig.httpCookieAcceptPolicy = .always
         sessionConfig.httpShouldSetCookies = true
         let ddSession = URLSession(configuration: sessionConfig)
         defer { ddSession.invalidateAndCancel() }
-
-        var challengeReq = URLRequest(url: URL(string: "https://dropdrive.rip/api/captcha/challenge")!)
-        challengeReq.httpMethod = "POST"
-        challengeReq.setValue(chromeUA, forHTTPHeaderField: "User-Agent")
-        challengeReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        challengeReq.setValue("https://dropdrive.rip", forHTTPHeaderField: "Origin")
-        challengeReq.setValue(canonicalPageURL, forHTTPHeaderField: "Referer")
-        challengeReq.httpBody = try JSONSerialization.data(withJSONObject: ["scope": "download"])
-
-        let verificationPayload: [String: Any]
-        if let (chalData, _) = try? await ddSession.data(for: challengeReq),
-           let chalJson = try? JSONSerialization.jsonObject(with: chalData) as? [String: Any],
-           (chalJson["success"] as? Bool) == true,
-           let challenge = chalJson["challenge"] as? [String: Any],
-           let chalToken = challenge["token"] as? String,
-           let seed = challenge["seed"] as? String,
-           let count = challenge["count"] as? Int,
-           let difficulty = challenge["difficulty"] as? Int {
-            await onProgress("Solving DropDrive PoW verification (\(count) challenges)…")
-            let nonces = await Self.solveDropDrivePoW(seed: seed, count: count, difficulty: difficulty)
-            verificationPayload = [
-                "pow_solution": [
-                    "token": chalToken,
-                    "nonces": nonces
-                ]
-            ]
-        } else {
-            await onProgress("Solving DropDrive Turnstile verification…")
-            let turnstileToken = try await WebKitSolver.shared.solveVikingTurnstile(
-                pageURL: canonicalPageURL,
-                sitekey: "0x4AAAAAAFWGUrSlc_hijW0Z"
-            )
-            verificationPayload = ["turnstile_token": turnstileToken]
-        }
-
-        await onProgress("Requesting 24-hour signed token from DropDrive API…")
 
         var infoComps = URLComponents(string: "https://dropdrive.rip/api/files/\(shortCode)")!
         var infoQuery = [URLQueryItem(name: "view", value: "1")]
@@ -1035,6 +999,7 @@ actor LinkResolverEngine {
 
         var infoReq = URLRequest(url: infoComps.url!)
         infoReq.setValue(chromeUA, forHTTPHeaderField: "User-Agent")
+        infoReq.setValue("application/json", forHTTPHeaderField: "Accept")
         infoReq.setValue(canonicalPageURL, forHTTPHeaderField: "Referer")
         let (infoData, _) = try await ddSession.data(for: infoReq)
         guard let infoJson = try? JSONSerialization.jsonObject(with: infoData) as? [String: Any] else {
@@ -1061,34 +1026,97 @@ actor LinkResolverEngine {
             sizeBytes = sz
         }
 
-        var verifyReq = URLRequest(url: URL(string: "https://dropdrive.rip/api/files/download-verification")!)
-        verifyReq.httpMethod = "POST"
-        verifyReq.setValue(chromeUA, forHTTPHeaderField: "User-Agent")
-        verifyReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        verifyReq.setValue("https://dropdrive.rip", forHTTPHeaderField: "Origin")
-        verifyReq.setValue(canonicalPageURL, forHTTPHeaderField: "Referer")
-        verifyReq.httpBody = try JSONSerialization.data(withJSONObject: verificationPayload)
-        _ = try await ddSession.data(for: verifyReq)
+        await onProgress("Checking DropDrive verification requirements…")
+        var challengeReq = URLRequest(url: URL(string: "https://dropdrive.rip/api/captcha/challenge")!)
+        challengeReq.httpMethod = "POST"
+        challengeReq.setValue(chromeUA, forHTTPHeaderField: "User-Agent")
+        challengeReq.setValue("application/json", forHTTPHeaderField: "Accept")
+        challengeReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        challengeReq.setValue("https://dropdrive.rip", forHTTPHeaderField: "Origin")
+        challengeReq.setValue(canonicalPageURL, forHTTPHeaderField: "Referer")
+        challengeReq.httpBody = try JSONSerialization.data(withJSONObject: ["scope": "download"])
 
-        var tokenReq = URLRequest(url: URL(string: "https://dropdrive.rip/api/files/\(fid)/token")!)
-        tokenReq.httpMethod = "POST"
-        tokenReq.setValue(chromeUA, forHTTPHeaderField: "User-Agent")
-        tokenReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        tokenReq.setValue("https://dropdrive.rip", forHTTPHeaderField: "Origin")
-        tokenReq.setValue(canonicalPageURL, forHTTPHeaderField: "Referer")
-        tokenReq.httpBody = try JSONSerialization.data(withJSONObject: [
-            "pwd": pwd,
-            "storageServerId": NSNull(),
-            "purpose": "download"
-        ])
-        let (tokenData, _) = try await ddSession.data(for: tokenReq)
-        let tokenJson = (try? JSONSerialization.jsonObject(with: tokenData) as? [String: Any]) ?? [:]
-        let apiError = tokenJson["error"] as? String
-        let directURL = tokenJson["downloadUrl"] as? String
+        var directURL: String?
+        var lastAPIError: String?
+
+        if let (chalData, _) = try? await ddSession.data(for: challengeReq),
+           let chalJson = try? JSONSerialization.jsonObject(with: chalData) as? [String: Any],
+           (chalJson["success"] as? Bool) == true,
+           let challenge = chalJson["challenge"] as? [String: Any],
+           let chalToken = challenge["token"] as? String,
+           let seed = challenge["seed"] as? String,
+           let count = challenge["count"] as? Int,
+           let difficulty = challenge["difficulty"] as? Int {
+            await onProgress("Solving DropDrive PoW verification (\(count) challenges)…")
+            let nonces = await Self.solveDropDrivePoW(seed: seed, count: count, difficulty: difficulty)
+            let powPayload: [String: Any] = [
+                "pow_solution": [
+                    "token": chalToken,
+                    "nonces": nonces
+                ]
+            ]
+
+            var verifyReq = URLRequest(url: URL(string: "https://dropdrive.rip/api/files/download-verification")!)
+            verifyReq.httpMethod = "POST"
+            verifyReq.setValue(chromeUA, forHTTPHeaderField: "User-Agent")
+            verifyReq.setValue("application/json", forHTTPHeaderField: "Accept")
+            verifyReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            verifyReq.setValue("https://dropdrive.rip", forHTTPHeaderField: "Origin")
+            verifyReq.setValue(canonicalPageURL, forHTTPHeaderField: "Referer")
+            verifyReq.httpBody = try JSONSerialization.data(withJSONObject: powPayload)
+
+            let (verifyData, verifyResp) = try await ddSession.data(for: verifyReq)
+            let verifyStatus = (verifyResp as? HTTPURLResponse)?.statusCode ?? 0
+            let verifyJson = (try? JSONSerialization.jsonObject(with: verifyData) as? [String: Any]) ?? [:]
+            if verifyStatus < 400 && (verifyJson["success"] as? Bool) == true {
+                await onProgress("Requesting 24-hour signed token from DropDrive API…")
+                var tokenReq = URLRequest(url: URL(string: "https://dropdrive.rip/api/files/\(fid)/token")!)
+                tokenReq.httpMethod = "POST"
+                tokenReq.setValue(chromeUA, forHTTPHeaderField: "User-Agent")
+                tokenReq.setValue("application/json", forHTTPHeaderField: "Accept")
+                tokenReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                tokenReq.setValue("https://dropdrive.rip", forHTTPHeaderField: "Origin")
+                tokenReq.setValue(canonicalPageURL, forHTTPHeaderField: "Referer")
+                tokenReq.httpBody = try JSONSerialization.data(withJSONObject: [
+                    "pwd": pwd,
+                    "storageServerId": NSNull(),
+                    "purpose": "download"
+                ])
+                let (tokenData, _) = try await ddSession.data(for: tokenReq)
+                let tokenJson = (try? JSONSerialization.jsonObject(with: tokenData) as? [String: Any]) ?? [:]
+                directURL = tokenJson["downloadUrl"] as? String
+                lastAPIError = tokenJson["error"] as? String
+            } else {
+                lastAPIError = verifyJson["error"] as? String
+            }
+        }
+
+        if directURL == nil || directURL?.isEmpty == true {
+            await onProgress("Opening DropDrive verification in WebKit…")
+            var webKitURL = canonicalPageURL
+            if !pwd.isEmpty, var comps = URLComponents(string: canonicalPageURL) {
+                comps.queryItems = [URLQueryItem(name: "pwd", value: pwd)]
+                webKitURL = comps.url?.absoluteString ?? canonicalPageURL
+            }
+            do {
+                directURL = try await WebKitSolver.shared.solveDropDrivePage(
+                    pageURL: webKitURL,
+                    fileID: fid,
+                    password: pwd
+                )
+            } catch {
+                if let lastAPIError, !lastAPIError.isEmpty {
+                    throw NSError(domain: "DropDrive", code: 403, userInfo: [
+                        NSLocalizedDescriptionKey: "\(lastAPIError) (\(error.localizedDescription))"
+                    ])
+                }
+                throw error
+            }
+        }
 
         guard let finalDirect = directURL, !finalDirect.isEmpty else {
             throw NSError(domain: "DropDrive", code: 500, userInfo: [
-                NSLocalizedDescriptionKey: apiError ?? "DropDrive did not return a downloadUrl."
+                NSLocalizedDescriptionKey: lastAPIError ?? "DropDrive did not return a downloadUrl."
             ])
         }
 

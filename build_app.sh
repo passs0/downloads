@@ -59,9 +59,9 @@ cat > "$APP_DIR/Contents/Info.plist" << 'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.8.1</string>
+    <string>1.8.2</string>
     <key>CFBundleVersion</key>
-    <string>1.8.1</string>
+    <string>1.8.2</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -93,9 +93,9 @@ PLIST
 if [ -d "assets/Downloads.icon" ]; then
     if xcrun --find actool >/dev/null 2>&1; then
         echo "Compiling the Light, Dark, Clear, and Tinted app icon variants..."
-        PARTIAL_PLIST="$(mktemp "${APP_DIR}/icon-partial.XXXXXX")"
-        xcrun actool "assets/Downloads.icon" \
-            --compile "$APP_DIR/Contents/Resources" \
+        PARTIAL_PLIST="$(mktemp "$(pwd)/${APP_DIR}/icon-partial.XXXXXX")"
+        xcrun actool "$(pwd)/assets/Downloads.icon" \
+            --compile "$(pwd)/$APP_DIR/Contents/Resources" \
             --platform macosx \
             --minimum-deployment-target 14.0 \
             --app-icon Downloads \

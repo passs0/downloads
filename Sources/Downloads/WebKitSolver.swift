@@ -736,6 +736,82 @@ final class WebKitSolver: NSObject, ObservableObject, WKNavigationDelegate {
             NSLocalizedDescriptionKey: "Timed out waiting for Send.now challenge to complete."
         ])
     }
+
+    /// Loads a DropDrive landing page in a visible WebKit window so the page's own verification
+    /// (PoW or interactive challenge) completes in-session, then requests the signed download URL.
+    func solveDropDrivePage(
+        pageURL: String,
+        fileID: String,
+        password: String
+    ) async throws -> String {
+        await acquireLock()
+        defer { releaseLock() }
+        try Task.checkCancellation()
+
+        currentActivity = "Verifying DropDrive download…"
+        showSolverWindow(title: "Verifying DropDrive Challenge…")
+
+        guard let url = URL(string: pageURL) else {
+            throw URLError(.badURL)
+        }
+        webView.load(URLRequest(url: url))
+
+        let fidData = try JSONSerialization.data(withJSONObject: fileID)
+        let pwdData = try JSONSerialization.data(withJSONObject: password)
+        let fidJSON = String(data: fidData, encoding: .utf8) ?? "\"\""
+        let pwdJSON = String(data: pwdData, encoding: .utf8) ?? "\"\""
+
+        let checkJS = """
+        (function() {
+            var verified = Boolean(window._downloadVerified || (window.DownloadVerification && window.DownloadVerification.isExempt && window.DownloadVerification.isExempt()));
+            if (verified && !window.__ddTokenFetching && !window.__ddDirectUrl && !window.__ddTokenError) {
+                window.__ddTokenFetching = true;
+                fetch('/api/files/' + \(fidJSON) + '/token', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                    body: JSON.stringify({ pwd: \(pwdJSON), storageServerId: null, purpose: 'download' })
+                }).then(function(r) { return r.json(); }).then(function(j) {
+                    if (j && j.downloadUrl) {
+                        window.__ddDirectUrl = j.downloadUrl;
+                    } else if (j && j.code === 'DOWNLOAD_VERIFICATION_REQUIRED') {
+                        window._downloadVerified = false;
+                        window.__ddTokenFetching = false;
+                    } else {
+                        window.__ddTokenError = (j && j.error) ? j.error : 'DropDrive did not return a downloadUrl.';
+                    }
+                }).catch(function(err) {
+                    window.__ddTokenError = err && err.message ? err.message : 'Failed to request DropDrive token.';
+                });
+            }
+            return JSON.stringify({
+                verified: verified,
+                direct: window.__ddDirectUrl || '',
+                error: window.__ddTokenError || ''
+            });
+        })()
+        """
+
+        for _ in 1...60 {
+            try await Task.sleep(nanoseconds: 1_000_000_000)
+            if userCancelledChallenge { throw CancellationError() }
+            guard let info = await evalJSON(checkJS) else { continue }
+            let direct = (info["direct"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !direct.isEmpty, direct.hasPrefix("http") {
+                return direct
+            }
+            let errMsg = (info["error"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !errMsg.isEmpty {
+                throw NSError(domain: "DropDrive", code: 403, userInfo: [
+                    NSLocalizedDescriptionKey: errMsg
+                ])
+            }
+        }
+
+        throw NSError(domain: "WebKitSolver", code: 408, userInfo: [
+            NSLocalizedDescriptionKey: "Timed out waiting for DropDrive verification to complete."
+        ])
+    }
 }
 
 struct SolverWebViewRepresentable: NSViewRepresentable {
